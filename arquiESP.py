@@ -65,7 +65,7 @@ def buscar_y_cortar_despues_f4(archivo_entrada, archivo_salida, log_callback=Non
             # Contar bytes 00 en la región
             count_00 = region.count(b'\x00')
             
-            # Verificar condición (entre 0 y 10 bytes 00)
+            # Verificar condición (entre 0 y 15 bytes 00)
             if 0 <= count_00 <= 15:
                 encontrado = True
                 break
@@ -78,8 +78,7 @@ def buscar_y_cortar_despues_f4(archivo_entrada, archivo_salida, log_callback=Non
             pos_corte = pos_inicio + len(patron_inicio)
             bytes_guardados = data[:pos_corte]
             
-            # Aplicar el segundo corte: eliminar todo antes del primer dato distinto de "00"
-            # que esté precedido por al menos 312 "00"
+            # Aplicar el segundo corte
             bytes_finales = aplicar_segundo_corte(bytes_guardados, log_callback)
             
             # Convertir a hexadecimal con formato legible
@@ -161,6 +160,7 @@ class ESP32ProtocolCommunicator:
         self.CMD_READ_DATA = 0x02
         self.CMD_CLEAR_MEMORY = 0x03
         self.CMD_GET_STATUS = 0x04
+        self.CMD_SEND_PARALLEL = 0x05  # Nuevo comando para disparar el envío paralelo
     
     def detect_esp32_port(self):
         ports = serial.tools.list_ports.comports()
@@ -176,7 +176,7 @@ class ESP32ProtocolCommunicator:
         if self.port is None:
             self.port = self.detect_esp32_port()
             if self.port is None:
-                return False
+                return False, "No se encontró un puerto compatible"
         
         try:
             self.ser = serial.Serial(
@@ -233,9 +233,53 @@ class ESP32ProtocolCommunicator:
                  bytes([checksum, self.END_BYTE]))
         
         return packet
+
+    def send_parallel_command(self, log_callback=None):
+        """Envía el comando CMD_SEND_PARALLEL para disparar el envío paralelo en la ESP32"""
+        if not self.is_connected:
+            if log_callback:
+                log_callback("❌ No hay conexión con la ESP32")
+            return False
+        try:
+            if log_callback:
+                log_callback("📤 Enviando comando CMD_SEND_PARALLEL (0x05)...")
+            packet = self.build_packet(self.CMD_SEND_PARALLEL)
+
+            # Limpiamos el buffer de entrada para leer solo la respuesta relevante
+            self.ser.reset_input_buffer()
+            self.ser.write(packet)
+            self.ser.flush()
+
+            # Esperamos respuesta corta del ESP32
+            time.sleep(2)
+            response_lines = []
+            start_time = time.time()
+            while time.time() - start_time < 4:
+                if self.ser.in_waiting > 0:
+                    line = self.ser.readline().decode('utf-8', errors='ignore').strip()
+                    if line:
+                        response_lines.append(line)
+                        if log_callback:
+                            log_callback(f"   ← {line}")
+                        # Mensajes típicos del firmware al recibir este comando
+                        if any(keyword in line for keyword in [
+                            "COMANDO DE ENVÍO PARALELO", 
+                            "Envío paralelo completado",
+                            "No hay datos almacenados"
+                        ]):
+                            break
+                else:
+                    time.sleep(0.1)
+            if not response_lines and log_callback:
+                log_callback("   ⏳ No se recibió respuesta al CMD_SEND_PARALLEL")
+            return True
+        except Exception as e:
+            if log_callback:
+                log_callback(f"❌ Error enviando CMD_SEND_PARALLEL: {e}")
+            return False
     
     def send_hex_data_protocol(self, hex_string, log_callback=None):
-        """Envía datos HEX usando el protocolo empaquetado"""
+        """Envía datos HEX usando el protocolo empaquetado (SOLO almacena)"""
         if not self.is_connected:
             if log_callback:
                 log_callback("❌ No hay conexión con la ESP32")
@@ -249,7 +293,7 @@ class ESP32ProtocolCommunicator:
                     log_callback(msg)
                 log_lines.append(msg)
             
-            log("🚀 ENVÍO CON PROTOCOLO - VERSIÓN CORREGIDA")
+            log("🚀 ENVÍO CON PROTOCOLO - ALMACENAMIENTO (CMD_STORE_DATA)")
             
             # Limpiar y validar HEX
             clean_hex = hex_string.replace(" ", "").replace("0x", "").replace(",", "").upper()
@@ -285,8 +329,8 @@ class ESP32ProtocolCommunicator:
             log(f"   [{packet[-2]:02X}] Checksum")
             log(f"   [55] End")
             
-            # ENVÍO MEJORADO
-            log("📤 Enviando paquete...")
+            # ENVÍO
+            log("📤 Enviando paquete CMD_STORE_DATA...")
             self.ser.reset_input_buffer()
             time.sleep(0.5)
             
@@ -296,8 +340,8 @@ class ESP32ProtocolCommunicator:
             
             log(f"✅ {bytes_written} bytes escritos en el puerto")
             
-            # Esperar y leer respuesta con más tiempo
-            log("📥 Esperando respuesta de la ESP32...")
+            # Esperar y leer respuesta
+            log("📥 Esperando respuesta de la ESP32 al almacenamiento...")
             time.sleep(3)
             
             response_lines = []
@@ -317,8 +361,17 @@ class ESP32ProtocolCommunicator:
             if not response_lines:
                 log("   ⏳ No se recibió respuesta de la ESP32")
             
-            # Verificar si hubo éxito
+            # Verificar si hubo éxito en el almacenamiento
             success = any("ALMACENADOS" in line or "CORRECTAMENTE" in line for line in response_lines)
+
+            if success:
+                log("✅ Datos almacenados correctamente en la ESP32")
+            else:
+                log("❌ El ESP32 no confirmó almacenamiento correcto")
+
+            # IMPORTANTE: aquí NO se envía CMD_SEND_PARALLEL.
+            # Eso queda a cargo del botón "Enviar Paralelo" en la GUI.
+
             return success
             
         except Exception as e:
@@ -365,7 +418,7 @@ class ESP32ProtocolCommunicator:
         """Limpia memoria usando protocolo"""
         if not self.is_connected:
             if log_callback:
-                log_callback("❌ No hay conexión con la ESP32")
+                log_callback("❌ No hay conexión con ESP32")
             return False
         
         try:
@@ -529,6 +582,7 @@ class ESP32GUI:
         ttk.Button(ops_frame, text="Leer Memoria", command=self.read_memory).pack(side='left', padx=5)
         ttk.Button(ops_frame, text="Limpiar Memoria", command=self.clear_memory).pack(side='left', padx=5)
         ttk.Button(ops_frame, text="Ver Estado", command=self.get_status).pack(side='left', padx=5)
+        ttk.Button(ops_frame, text="Enviar Paralelo", command=self.send_parallel).pack(side='left', padx=5)
     
     def create_direct_processing_tab(self, parent):
         ttk.Label(parent, text="Procesamiento Directo EXE → ESP32", font=('Arial', 12, 'bold')).grid(row=0, column=0, columnspan=3, pady=10)
@@ -650,12 +704,27 @@ class ESP32GUI:
             return
         
         def worker():
-            self.log("📤 Enviando datos HEX...")
+            self.log("📤 Enviando datos HEX (CMD_STORE_DATA)...")
             success = self.esp32.send_hex_data_protocol(hex_data, self.log)
             if success:
-                self.log("✅ Datos enviados exitosamente")
+                self.log("✅ Datos enviados y almacenados exitosamente. Ahora puedes pulsar 'Enviar Paralelo'.")
             else:
                 self.log("❌ Error enviando datos")
+        
+        threading.Thread(target=worker, daemon=True).start()
+    
+    def send_parallel(self):
+        if not self.esp32.is_connected:
+            messagebox.showerror("Error", "No hay conexión con ESP32")
+            return
+        
+        def worker():
+            self.log("📤 Enviando comando de envío paralelo (CMD_SEND_PARALLEL)...")
+            success = self.esp32.send_parallel_command(self.log)
+            if success:
+                self.log("✅ Comando CMD_SEND_PARALLEL enviado")
+            else:
+                self.log("❌ Error enviando comando CMD_SEND_PARALLEL")
         
         threading.Thread(target=worker, daemon=True).start()
     
@@ -797,10 +866,10 @@ class ESP32GUI:
                     
                     self.log(f"✅ Datos extraídos: {len(bytes_finales)} bytes")
                     
-                    # Enviar directamente a la ESP32
+                    # Enviar directamente a la ESP32 (solo almacena)
                     success = self.esp32.send_hex_data_protocol(hex_formateado, self.log)
                     if success:
-                        self.log("✅ Procesamiento y envío completados exitosamente")
+                        self.log("✅ Procesamiento y almacenamiento completados. Luego puedes usar 'Enviar Paralelo'.")
                     else:
                         self.log("❌ Error en el envío de datos")
                     return
@@ -825,7 +894,7 @@ class ESP32GUI:
 # =============================================================================
 
 if __name__ == "__main__":
-    # Configurar estilo para botones
+    # Configurar estilo para botones (para alta DPI en Windows)
     try:
         from ctypes import windll
         windll.shcore.SetProcessDpiAwareness(1)
